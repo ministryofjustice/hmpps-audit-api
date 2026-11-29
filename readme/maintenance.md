@@ -53,20 +53,60 @@ To register pre-commit check to run Ktlint format:
 ./gradlew addKtlintCheckGitPreCommitHook
 ```
 
-### Temporary Parquet test endpoints
+### Date-based audit consolidations
 
-Both endpoints require `ROLE_AUDIT_INTEGRATION_TEST`. They bypass SQS and make
-no S3 writes; existing ingestion is unchanged.
+`POST /internal/integration-test/{auditEventType}/consolidations?date=yyyy-MM-dd` (role
+`ROLE_AUDIT_INTEGRATION_TEST`) consolidates one UTC day of audit events from Postgres into a
+single Parquet file in S3. It returns 202 and runs in the background; there is no status
+endpoint, so check the logs (`Starting`/`Completed`/`failed` messages). No daily
+consolidation is scheduled yet. SQS ingestion, per-event S3 writes and Athena queries are
+unchanged.
 
-1. `POST /internal/integration-test/STAFF/parquet-batches` saves 10 synthetic STAFF
-   events directly to Postgres and returns `{"batchId":"<uuid>"}`.
-2. `GET /internal/integration-test/STAFF/parquet-batches/{batchId}` returns those
-   events as a single downloadable Snappy Parquet file using the existing schema.
+Configuration:
+- `AUDIT_CONSOLIDATION_ENABLED` (default `false`): returns 503 while disabled.
+- `AUDIT_CONSOLIDATION_ENABLED_TYPES` (default `STAFF`): other types return 400.
+  `PERSON_ON_PROBATION` has no bucket yet, so enabling it fails startup.
+- Files are written to the type's ingestion bucket (`aws.s3.auditBucketName` for `STAFF`,
+  `aws.s3.prisonerAuditBucketName` for `PRISONER`) at
+  `<type>/year=<year>/month=<month>/day=<day>/audit-events.parquet`.
 
-Each creation request produces a separate batch. Downloads exclude ordinary audit
-events and other batches. An unknown batch returns 404; an incomplete or oversized
-batch returns 409. Test records remain in Postgres for repeat downloads.
-New events share a batch-scoped operation ID (the batch UUID including hyphens) and
-subject ID (`TEST_<batchId>`, matching `who`), with subject type `USER_ID`.
-Previously created batches are not changed.
-These endpoints are temporary and should be removed after validating aggregation.
+Behaviour:
+- Events are selected by occurrence time, UTC midnight inclusive to the next UTC midnight
+  exclusive, in a repeatable-read snapshot, ordered by `(occurred, id)`.
+- Rows are streamed (fetch size 1000) into a temporary Snappy Parquet file, uploaded in a
+  single `PutObject`, then the temporary file is deleted. Source rows are not deleted.
+- An empty day produces a valid empty file. Reruns overwrite that date's file.
+- Each instance runs one consolidation at a time with one queued; a full queue returns
+  503. Replicas are not coordinated. Failures are logged only; resubmit to retry.
+
+`V1_7__add_audit_event_occurred_id_indexes.sql` adds the `(occurred, id)` indexes. The
+Postgres version uses `CREATE INDEX CONCURRENTLY`, which needs
+`spring.flyway.postgresql.transactional-lock: false` in `application.yml` so startup doesn't
+hang; the H2 version uses a plain `CREATE INDEX`.
+
+For LocalStack, create the bucket
+(`aws --endpoint-url=http://localhost:4566 s3 mb s3://hmpps-audit-bucket`) and set
+`AUDIT_CONSOLIDATION_ENABLED=true`. For a host-run application, also set
+`AWS_ENDPOINT_URL_S3=http://localhost:4566`, `AWS_ACCESS_KEY_ID=dummy` and
+`AWS_SECRET_ACCESS_KEY=dummy`.
+
+### Dev consolidation integration test
+
+Profiles: `dev` is for running locally; `aws-testing` is for the deployed dev environment
+(set in `helm_deploy/values-dev.yaml`). `aws-testing` enables consolidation for `STAFF` and
+`PRISONER` and loads `DevTestingController` (`/internal/dev-testing`, role
+`ROLE_AUDIT_INTEGRATION_TEST`), which is not available in other environments.
+
+After each dev deployment, `dev_integration_tests` in `pipeline.yml` runs
+`environment_integration_test.yml` for `STAFF`, then `PRISONER`:
+1. `POST /consolidation/{type}/test-events` sends 5 events through the audit queue on a
+   random date between 1900 and 2022, waits for them to be saved, and returns
+   `{runId, date, events}`. The run ID is used as the events' correlation ID.
+2. `POST /consolidation/{type}/consolidations` with `{runId, date}` starts the real
+   consolidation job for that date.
+3. `POST /consolidation/{type}/assertion` with `{runId, date}` reads the consolidated file
+   and compares it with the run's events: 200 passed, 404 not ready yet, 400 unknown run,
+   500 mismatch. The workflow retries on 404 for up to 20 attempts, 10 seconds apart;
+   consolidation in dev takes around 90 seconds.
+
+Test events and consolidated files are not cleaned up yet.
