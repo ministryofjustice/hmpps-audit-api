@@ -90,23 +90,27 @@ For LocalStack, create the bucket
 `AWS_ENDPOINT_URL_S3=http://localhost:4566`, `AWS_ACCESS_KEY_ID=dummy` and
 `AWS_SECRET_ACCESS_KEY=dummy`.
 
-### Dev consolidation integration test
+### Consolidation integration test
 
-Profiles: `dev` is for running locally; `aws-testing` is for the deployed dev environment
-(set in `helm_deploy/values-dev.yaml`). `aws-testing` enables consolidation for `STAFF` and
-`PRISONER` and loads `DevTestingController` (`/internal/dev-testing`, role
-`ROLE_AUDIT_INTEGRATION_TEST`), which is not available in other environments.
+Profiles: `dev` is for running locally; `aws-testing` is for the deployed dev and preprod
+environments (set in `helm_deploy/values-dev.yaml` and `values-preprod.yaml`). `aws-testing`
+enables consolidation for `STAFF` and `PRISONER` and loads `DevTestingController`
+(`/internal/dev-testing`, role `ROLE_AUDIT_INTEGRATION_TEST`), which is not available in prod.
 
-After each dev deployment, `dev_integration_tests` in `pipeline.yml` runs
-`environment_integration_test.yml` for `STAFF`, then `PRISONER`:
+After each dev and preprod deployment, `dev_integration_tests`/`preprod_integration_tests` in
+`pipeline.yml` run `environment_integration_test.yml` for `STAFF`, then `PRISONER`. There is
+no prod integration test.
+
 1. `POST /consolidation/{type}/test-events` sends 5 events through the audit queue on a
    random date between 1900 and 2022, waits for them to be saved, and returns
    `{runId, date, events}`. The run ID is used as the events' correlation ID.
 2. `POST /consolidation/{type}/consolidations` with `{runId, date}` starts the real
-   consolidation job for that date.
+   consolidation job for that date, writing to `integration-tests/<type>/year=Y/month=M/day=D/`
+   instead of the real folder.
 3. `POST /consolidation/{type}/assertion` with `{runId, date}` reads the consolidated file
    and compares it with the run's events: 200 passed, 404 not ready yet, 400 unknown run,
    500 mismatch. The workflow retries on 404 for up to 20 attempts, 10 seconds apart;
    consolidation in dev takes around 90 seconds.
 
-Test events and consolidated files are not cleaned up yet.
+Test events and consolidated test files are never deleted: Postgres and the S3 bucket (governance
+mode) are both locked down.

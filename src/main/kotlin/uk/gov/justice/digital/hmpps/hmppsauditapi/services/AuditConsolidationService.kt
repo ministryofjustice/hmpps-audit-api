@@ -22,12 +22,12 @@ class AuditConsolidationService(
   private val athenaPropertiesFactory: AthenaPropertiesFactory,
   @Qualifier("auditConsolidationExecutor") private val taskExecutor: TaskExecutor,
 ) {
-  fun startConsolidationJob(eventType: AuditEventType, queryDate: LocalDate) {
+  fun startConsolidationJob(eventType: AuditEventType, queryDate: LocalDate, keyPrefix: String = "") {
     checkFeatureFlagEnabled(eventType)
     try {
       taskExecutor.execute {
         try {
-          consolidateAuditEventsOnDate(eventType, queryDate)
+          consolidateAuditEventsOnDate(eventType, queryDate, keyPrefix)
         } catch (e: Exception) {
           log.error("{} audit consolidation for {} failed; resubmit to retry", eventType, queryDate, e)
         }
@@ -38,14 +38,14 @@ class AuditConsolidationService(
     }
   }
 
-  private fun consolidateAuditEventsOnDate(eventType: AuditEventType, queryDate: LocalDate) {
+  private fun consolidateAuditEventsOnDate(eventType: AuditEventType, queryDate: LocalDate, keyPrefix: String) {
     checkFeatureFlagEnabled(eventType)
     log.info("Starting {} audit consolidation for {}", eventType, queryDate)
     val file = Files.createTempFile("${eventType.name.lowercase()}-audit-consolidation-$queryDate-", ".parquet")
     try {
       val numberOfEvents = consolidationWriter.write(eventType, queryDate, file)
       val s3BucketName = athenaPropertiesFactory.getProperties(eventType).s3BucketName
-      auditS3Client.saveConsolidatedAuditEvents(file, s3BucketName, generateFilename(eventType, queryDate))
+      auditS3Client.saveConsolidatedAuditEvents(file, s3BucketName, generateFilename(eventType, queryDate, keyPrefix))
       log.info("Completed {} audit consolidation for {} with {} events", eventType, queryDate, numberOfEvents)
     } finally {
       Files.deleteIfExists(file)
@@ -68,4 +68,4 @@ class AuditConsolidationService(
   }
 }
 
-fun generateFilename(eventType: AuditEventType, date: LocalDate) = "${eventType.name.lowercase()}/year=${date.year}/month=${date.monthValue}/day=${date.dayOfMonth}/audit-events.parquet"
+fun generateFilename(eventType: AuditEventType, date: LocalDate, keyPrefix: String = "") = "$keyPrefix${eventType.name.lowercase()}/year=${date.year}/month=${date.monthValue}/day=${date.dayOfMonth}/audit-events.parquet"

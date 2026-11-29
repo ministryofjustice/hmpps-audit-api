@@ -106,9 +106,6 @@ jobs:
           echo "$RESPONSE"
           echo "Consolidation of $AUDIT_EVENT_TYPE audit events for $TEST_DATE accepted"
 
-      - name: Wait for consolidation job to complete
-        run: sleep 5
-
       - name: Step 3 - Assert consolidated file contains the test events
         env:
           TOKEN: ${{ steps.get_token.outputs.token }}

@@ -109,6 +109,15 @@ class AuditConsolidationServiceTest {
   }
 
   @Test
+  fun `key prefix puts the consolidated file under a separate folder`() {
+    runTasksImmediately()
+
+    service.startConsolidationJob(eventType, queryDate, "integration-tests/")
+
+    verify(auditS3Client).saveConsolidatedAuditEvents(any<Path>(), eq(bucket(eventType)), eq("integration-tests/${key(eventType)}"))
+  }
+
+  @Test
   fun `generation failure removes the temporary file without uploading`() {
     runTasksImmediately()
     whenever(consolidationWriter.write(any(), any(), any())).thenThrow(IllegalStateException("Generation failed"))

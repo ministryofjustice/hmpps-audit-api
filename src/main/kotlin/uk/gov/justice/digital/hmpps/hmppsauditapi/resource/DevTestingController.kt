@@ -94,7 +94,7 @@ class DevTestingController(
   ) {
     checkSupported(auditEventType)
     findRequiredTestRunEvents(auditEventType, testRun)
-    auditConsolidationService.startConsolidationJob(auditEventType, testRun.date)
+    auditConsolidationService.startConsolidationJob(auditEventType, testRun.date, TEST_KEY_PREFIX)
     log.info("Started {} consolidation for test run {} on {}", auditEventType, testRun.runId, testRun.date)
   }
 
@@ -107,7 +107,7 @@ class DevTestingController(
     val testRunEvents = findRequiredTestRunEvents(auditEventType, testRun)
     val testRunEventIds = testRunEvents.mapNotNull { it.id }.toSet()
     val bucketName = athenaPropertiesFactory.getProperties(auditEventType).s3BucketName
-    val parquetFilename = generateFilename(auditEventType, testRun.date)
+    val parquetFilename = generateFilename(auditEventType, testRun.date, TEST_KEY_PREFIX)
     val file = Files.createTempFile("${auditEventType.name.lowercase()}-consolidation-test-${testRun.date}-", ".parquet")
 
     try {
@@ -237,6 +237,8 @@ class DevTestingController(
     val SAVE_POLL_INTERVAL: Duration = Duration.ofMillis(500)
     const val TEST_EVENT_WHAT = "CONSOLIDATION_INTEGRATION_TEST"
     const val TEST_EVENT_WHO = "CONSOLIDATION_TEST"
+
+    const val TEST_KEY_PREFIX = "integration-tests/"
     const val MILLIS_PER_DAY = 24L * 60 * 60 * 1000
     val TEST_DATE_RANGE_START: LocalDate = LocalDate.of(1900, 1, 1)
     val TEST_DATE_RANGE_END_EXCLUSIVE: LocalDate = LocalDate.of(2023, 1, 1)
