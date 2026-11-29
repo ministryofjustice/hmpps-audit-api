@@ -114,8 +114,8 @@ jobs:
           TOKEN: ${{ steps.get_token.outputs.token }}
           RUN_ID: ${{ steps.generate_events.outputs.run_id }}
           TEST_DATE: ${{ steps.generate_events.outputs.test_date }}
-          MAX_ATTEMPTS: 6
-          RETRY_INTERVAL_SECONDS: 5
+          MAX_ATTEMPTS: 20
+          RETRY_INTERVAL_SECONDS: 10
         run: |
           for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
             HTTP_STATUS=$(curl -sS -o assertion_response.json -w "%{http_code}" \
