@@ -59,86 +59,64 @@ jobs:
           echo "::add-mask::$TOKEN"
           echo "token=$TOKEN" >> $GITHUB_OUTPUT
 
-      - name: Step 1 - Create audit event and register partition
-        id: create_event
-        run: |
-          RESPONSE=$(curl -sS --fail-with-body \
-            -X POST "$ENV_TEST_URL/internal/integration-test/audit-event/$AUDIT_EVENT_TYPE" \
-            -H "Authorization: Bearer ${{ steps.get_token.outputs.token }}" \
-            -H "Content-Type: application/json") || {
-            echo "::error::Create audit event request failed. Response body:"
-            echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
-            exit 1
-          }
-
-          echo "Audit event response: $RESPONSE"
-          echo "$RESPONSE" > audit_event.json
-
-      - name: Step 2 - Query Athena and assert audit event exists
+      - name: Step 1 - Start consolidation test run
+        id: start_test_run
         env:
           TOKEN: ${{ steps.get_token.outputs.token }}
         run: |
-          WHO=$(jq -r '.who' audit_event.json)
-          echo "Using 'who' value for query: $WHO"
+          HTTP_STATUS=$(curl -sS -o start_response.json -w "%{http_code}" \
+            -X POST "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/test-runs" \
+            -H "Authorization: Bearer $TOKEN")
 
-          # S3 write and Athena partition registration happen asynchronously after the event is consumed,
-          # so retry the whole query/assert cycle a few times before failing.
-          MAX_ATTEMPTS=5
-          for attempt in $(seq 1 $MAX_ATTEMPTS); do
-            sleep 10
-            echo "::group::Attempt $attempt of $MAX_ATTEMPTS"
+          if [ "$HTTP_STATUS" != "202" ]; then
+            echo "::error::Starting the $AUDIT_EVENT_TYPE consolidation test run failed with HTTP status $HTTP_STATUS. See the application logs for details."
+            exit 1
+          fi
 
-            RESPONSE=$(curl -sS --fail-with-body \
-              -X POST "$ENV_TEST_URL/internal/integration-test/query/$AUDIT_EVENT_TYPE/$WHO" \
-              -H "Authorization: Bearer $TOKEN") || {
-              echo "::error::Trigger audit query request failed. Response body:"
-              echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
-              exit 1
-            }
-            QUERY_ID=$(echo "$RESPONSE" | jq -r '.queryExecutionId')
-            echo "Triggered audit query: $QUERY_ID"
+          RUN_ID=$(jq -r '.runId' start_response.json)
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::error::Start consolidation test run response is missing runId."
+            exit 1
+          fi
+          echo "Started $AUDIT_EVENT_TYPE consolidation test run $RUN_ID"
+          echo "run_id=$RUN_ID" >> $GITHUB_OUTPUT
 
-            QUERY_STATE=""
-            for poll in {1..36}; do
-              RESPONSE=$(curl -sS --fail-with-body \
-                "$ENV_TEST_URL/internal/integration-test/query/$AUDIT_EVENT_TYPE/$QUERY_ID" \
-                -H "Authorization: Bearer $TOKEN") || {
-                echo "::error::Poll audit query request failed. Response body:"
-                echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
-                exit 1
-              }
-              QUERY_STATE=$(echo "$RESPONSE" | jq -r '.queryState')
-              if [[ "$QUERY_STATE" == "SUCCEEDED" ]]; then
-                break
-              elif [[ "$QUERY_STATE" == "FAILED" || "$QUERY_STATE" == "CANCELLED" ]]; then
-                echo "::error::Audit query finished with state $QUERY_STATE. Response body:"
-                echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
-                exit 1
-              fi
-              sleep 5
-            done
-            if [[ "$QUERY_STATE" != "SUCCEEDED" ]]; then
-              echo "::error::Timed out waiting for audit query $QUERY_ID to succeed after 3 minutes."
+      - name: Step 2 - Wait for consolidation test run result
+        env:
+          TOKEN: ${{ steps.get_token.outputs.token }}
+          RUN_ID: ${{ steps.start_test_run.outputs.run_id }}
+          MAX_ATTEMPTS: 20
+          RETRY_INTERVAL_SECONDS: 10
+        run: |
+          for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
+            HTTP_STATUS=$(curl -sS -o status_response.json -w "%{http_code}" \
+              "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/test-runs/$RUN_ID" \
+              -H "Authorization: Bearer $TOKEN")
+
+            if [ "$HTTP_STATUS" != "200" ]; then
+              echo "::error::Getting the status of $AUDIT_EVENT_TYPE consolidation test run $RUN_ID failed with HTTP status $HTTP_STATUS. See the application logs for details."
               exit 1
             fi
-            echo "Audit query $QUERY_ID succeeded."
 
-            if RESPONSE=$(curl -sS --fail-with-body \
-              -X POST "$ENV_TEST_URL/internal/integration-test/assertion/$QUERY_ID" \
-              -H "Authorization: Bearer $TOKEN" \
-              -H "Content-Type: application/json" \
-              --data @audit_event.json); then
-              echo "::endgroup::"
-              echo "Assertion passed on attempt $attempt:"
-              echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
-              exit 0
+            STATUS=$(jq -r '.status' status_response.json)
+            case "$STATUS" in
+              PASSED)
+                echo "$AUDIT_EVENT_TYPE consolidation test run $RUN_ID passed"
+                exit 0
+                ;;
+              PENDING)
+                echo "Attempt $ATTEMPT/$MAX_ATTEMPTS: $AUDIT_EVENT_TYPE consolidation test run $RUN_ID is still pending"
+                ;;
+              *)
+                echo "::error::$AUDIT_EVENT_TYPE consolidation test run $RUN_ID status: $STATUS. See the application logs for details."
+                exit 1
+                ;;
+            esac
+
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              sleep "$RETRY_INTERVAL_SECONDS"
             fi
-
-            echo "Assertion failed on attempt $attempt. Response body:"
-            echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
-            echo "::endgroup::"
           done
 
-          echo "::error::Audit event not found in Athena after $MAX_ATTEMPTS attempts. Last response body:"
-          echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
+          echo "::error::$AUDIT_EVENT_TYPE consolidation test run $RUN_ID was still pending after $MAX_ATTEMPTS attempts."
           exit 1

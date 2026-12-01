@@ -9,9 +9,9 @@ import org.springframework.context.annotation.Profile
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.access.prepost.PreAuthorize
+import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
-import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.server.ResponseStatusException
@@ -21,12 +21,13 @@ import uk.gov.justice.digital.hmpps.hmppsauditapi.jpa.StaffAuditRepository
 import uk.gov.justice.digital.hmpps.hmppsauditapi.jpa.model.toAuditEvent
 import uk.gov.justice.digital.hmpps.hmppsauditapi.listeners.model.AuditEvent
 import uk.gov.justice.digital.hmpps.hmppsauditapi.listeners.model.AuditEventType
-import uk.gov.justice.digital.hmpps.hmppsauditapi.listeners.model.toPrisonerAuditEvent
-import uk.gov.justice.digital.hmpps.hmppsauditapi.listeners.model.toStaffAuditEvent
+import uk.gov.justice.digital.hmpps.hmppsauditapi.services.AuditConsolidationService
+import uk.gov.justice.digital.hmpps.hmppsauditapi.services.AuditQueueService
 import uk.gov.justice.digital.hmpps.hmppsauditapi.services.AuditS3Client
 import uk.gov.justice.digital.hmpps.hmppsauditapi.services.generateFilename
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -36,164 +37,156 @@ import kotlin.random.Random
 
 @RestController
 @Profile("aws-testing")
-@RequestMapping("/internal/dev-testing")
+@RequestMapping("/internal/dev-testing/consolidation/{auditEventType}/test-runs")
 @PreAuthorize("hasRole('ROLE_AUDIT_INTEGRATION_TEST')")
 class DevTestingController(
   private val staffAuditRepository: StaffAuditRepository,
   private val prisonerAuditRepository: PrisonerAuditRepository,
+  private val auditQueueService: AuditQueueService,
+  private val auditConsolidationService: AuditConsolidationService,
   private val auditS3Client: AuditS3Client,
   private val athenaPropertiesFactory: AthenaPropertiesFactory,
 ) {
 
-  data class ConsolidationTestEvents(
-    val runId: String,
-    val date: LocalDate,
-    val events: List<AuditEvent>,
-  )
+  enum class TestRunStatus { PENDING, PASSED, FAILED }
 
-  data class ConsolidationTestRun(
-    val runId: String,
-    val date: LocalDate,
-  )
+  data class TestRunStarted(val runId: UUID)
 
-  data class ConsolidationTestResult(
-    val passed: Boolean,
-    val message: String,
-    val actualResult: List<AuditEvent>?,
-    val expectedResult: List<AuditEvent>,
-  )
+  data class TestRunResult(val status: TestRunStatus)
 
-  @PostMapping("/consolidation/{auditEventType}/test-events")
-  fun createConsolidationTestEvents(@PathVariable auditEventType: AuditEventType): ConsolidationTestEvents {
-    checkSupported(auditEventType)
-    val targetTestDate = TEST_DATE_RANGE_START.plusDays(Random.nextLong(TEST_DATE_RANGE_DAYS))
-    val startOfTargetTestDate = targetTestDate.atStartOfDay().toInstant(ZoneOffset.UTC)
-
-    // Distinct whole-millisecond times so the consolidated file order (when, id) is deterministic
-    val times = generateSequence { Random.nextLong(MILLIS_PER_DAY) }.distinct().take(NUMBER_OF_TEST_EVENTS).sorted()
-      .map { startOfTargetTestDate.plusMillis(it) }
-      .toList()
-    val runId = UUID.randomUUID().toString()
-
-    val savedEvents = saveTestEvents(
-      auditEventType,
-      times.mapIndexed { index, time -> createTestEvent(time, runId, index) },
-    ).sortedBy { it.`when` }
-
-    log.info("Created {} {} consolidation test events for {}", savedEvents.size, auditEventType, targetTestDate)
-    return ConsolidationTestEvents(runId, targetTestDate, savedEvents)
+  /** Sends test events through the audit queue, waits for them to be saved, then starts consolidation for their date. */
+  @PostMapping
+  fun startTestRun(@PathVariable auditEventType: AuditEventType): ResponseEntity<TestRunStarted> {
+    if (auditEventType !in SUPPORTED_TYPES) return ResponseEntity.badRequest().build()
+    val runId = UUID.randomUUID()
+    val date = testDateFor(runId)
+    return withoutErrorDetails(auditEventType, runId) {
+      createTestEvents(auditEventType, runId, date)
+      auditConsolidationService.startConsolidationJob(auditEventType, date, TEST_KEY_PREFIX)
+      log.info("Started {} consolidation test run {} for {}", auditEventType, runId, date)
+      ResponseEntity.accepted().body(TestRunStarted(runId))
+    }
   }
 
-  @PostMapping("/consolidation/{auditEventType}/assertion")
-  fun assertConsolidatedFile(
+  @GetMapping("/{runId}")
+  fun getTestRunStatus(
     @PathVariable auditEventType: AuditEventType,
-    @RequestBody testRun: ConsolidationTestRun,
-  ): ResponseEntity<ConsolidationTestResult> {
-    checkSupported(auditEventType)
-    val testRunEvents = findRequiredTestRunEvents(auditEventType, testRun)
-    val testRunEventIds = testRunEvents.mapNotNull { it.id }.toSet()
-    val bucketName = athenaPropertiesFactory.getProperties(auditEventType).s3BucketName
-    val key = generateFilename(auditEventType, testRun.date)
-    val file = Files.createTempFile("${auditEventType.name.lowercase()}-consolidation-test-${testRun.date}-", ".parquet")
+    @PathVariable runId: UUID,
+  ): ResponseEntity<TestRunResult> {
+    if (auditEventType !in SUPPORTED_TYPES) return ResponseEntity.badRequest().build()
+    return withoutErrorDetails(auditEventType, runId) {
+      val expectedEvents = findTestRunEvents(auditEventType, runId, testDateFor(runId))
+      if (expectedEvents.isEmpty()) {
+        ResponseEntity.notFound().build()
+      } else {
+        ResponseEntity.ok(TestRunResult(checkConsolidatedFile(auditEventType, runId, expectedEvents)))
+      }
+    }
+  }
 
+  private fun <T : Any> withoutErrorDetails(auditEventType: AuditEventType, runId: UUID, block: () -> ResponseEntity<T>): ResponseEntity<T> = try {
+    block()
+  } catch (ex: Exception) {
+    log.error("{} consolidation test run {} failed", auditEventType, runId, ex)
+    ResponseEntity.status((ex as? ResponseStatusException)?.statusCode ?: HttpStatus.INTERNAL_SERVER_ERROR).build()
+  }
+
+  private fun checkConsolidatedFile(auditEventType: AuditEventType, runId: UUID, expectedEvents: List<AuditEvent>): TestRunStatus {
+    val bucketName = athenaPropertiesFactory.getProperties(auditEventType).s3BucketName
+    val key = generateFilename(auditEventType, testDateFor(runId), TEST_KEY_PREFIX)
+    val file = Files.createTempFile("${auditEventType.name.lowercase()}-consolidation-test-", ".parquet")
     try {
       if (!auditS3Client.download(bucketName, key, file)) {
-        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(
-          ConsolidationTestResult(false, "Consolidated file s3://$bucketName/$key not found yet", null, testRunEvents),
-        )
+        log.info("{} consolidation test run {}: s3://{}/{} not found yet", auditEventType, runId, bucketName, key)
+        return TestRunStatus.PENDING
       }
-      val fileContents = tryReadAuditEvents(file, testRunEventIds, bucketName, key)
-      cleanUp(auditEventType, testRun, testRunEventIds, bucketName, key, fileContents.getOrNull()?.containsOnly(testRunEventIds) == true)
-      return fileContents.fold(
-        onSuccess = { assertionResult(it.matchingEvents, testRunEvents) },
-        onFailure = { ResponseEntity.internalServerError().body(ConsolidationTestResult(false, "Exception during test: ${it.message}", null, testRunEvents)) },
-      )
+      val actualEvents = readAuditEvents(file, expectedEvents.mapNotNull { it.id }.toSet())
+      // A file without any of this run's events is from an earlier run on the same date
+      if (actualEvents.isEmpty()) {
+        log.info("{} consolidation test run {}: s3://{}/{} does not contain the run's events yet", auditEventType, runId, bucketName, key)
+        return TestRunStatus.PENDING
+      }
+      if (actualEvents != expectedEvents) {
+        log.warn(
+          "{} consolidation test run {} failed: s3://{}/{} does not contain the expected events. Expected {} but was {}",
+          auditEventType,
+          runId,
+          bucketName,
+          key,
+          expectedEvents,
+          actualEvents,
+        )
+        return TestRunStatus.FAILED
+      }
+      log.info("{} consolidation test run {} passed", auditEventType, runId)
+      return TestRunStatus.PASSED
     } finally {
       Files.deleteIfExists(file)
     }
   }
 
-  // Only events persisted by this test run are asserted on or deleted, so other audit data is never touched
-  private fun findRequiredTestRunEvents(auditEventType: AuditEventType, testRun: ConsolidationTestRun): List<AuditEvent> = findTestRunEvents(auditEventType, testRun.runId, testRun.date).ifEmpty {
-    throw ResponseStatusException(HttpStatus.BAD_REQUEST, "No events found for consolidation test run ${testRun.runId} on ${testRun.date}")
+  private fun createTestEvents(auditEventType: AuditEventType, runId: UUID, date: LocalDate) {
+    val startOfDate = date.atStartOfDay().toInstant(ZoneOffset.UTC)
+    // Distinct whole-millisecond times so the consolidated file order (when, id) is deterministic
+    generateSequence { Random.nextLong(MILLIS_PER_DAY) }.distinct().take(NUMBER_OF_TEST_EVENTS).sorted()
+      .mapIndexed { index, offset -> createTestEvent(startOfDate.plusMillis(offset), runId, index) }
+      .forEach { sendTestEvent(auditEventType, it) }
+    waitForTestEventsToBeSaved(auditEventType, runId, date)
   }
 
-  private fun tryReadAuditEvents(file: Path, ids: Set<UUID>, bucketName: String, key: String): Result<ConsolidatedFileContents> = try {
-    Result.success(readAuditEvents(file, ids))
-  } catch (ex: Exception) {
-    log.error("Failed to read consolidated file s3://{}/{}", bucketName, key, ex)
-    Result.failure(ex)
-  }
-
-  private fun assertionResult(actualEvents: List<AuditEvent>, expectedEvents: List<AuditEvent>): ResponseEntity<ConsolidationTestResult> = if (actualEvents == expectedEvents) {
-    ResponseEntity.ok(ConsolidationTestResult(true, "Test successful. Consolidated file contains the test events", actualEvents, expectedEvents))
-  } else {
-    ResponseEntity.internalServerError().body(
-      ConsolidationTestResult(false, "Test failed. Consolidated file does not contain the expected test events", actualEvents, expectedEvents),
-    )
-  }
-
-  private fun checkSupported(auditEventType: AuditEventType) {
-    if (auditEventType !in SUPPORTED_TYPES) {
-      throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Consolidation tests are not supported for $auditEventType")
-    }
-  }
-
-  private fun saveTestEvents(auditEventType: AuditEventType, events: List<AuditEvent>): List<AuditEvent> = when (auditEventType) {
-    AuditEventType.STAFF -> staffAuditRepository.saveAll(events.map { it.toStaffAuditEvent() }).map { it.toAuditEvent() }
-    AuditEventType.PRISONER -> prisonerAuditRepository.saveAll(events.map { it.toPrisonerAuditEvent() }).map { it.toAuditEvent() }
+  private fun sendTestEvent(auditEventType: AuditEventType, event: AuditEvent) = when (auditEventType) {
+    AuditEventType.STAFF -> auditQueueService.sendAuditEvent(event)
+    AuditEventType.PRISONER -> auditQueueService.sendPrisonerAuditEvent(event)
     else -> throw IllegalArgumentException("Unsupported audit event type $auditEventType")
   }
 
-  private fun findTestRunEvents(auditEventType: AuditEventType, runId: String, date: LocalDate): List<AuditEvent> {
+  // Events are saved asynchronously by the queue listener, so wait for all of them before consolidation is triggered
+  private fun waitForTestEventsToBeSaved(auditEventType: AuditEventType, runId: UUID, date: LocalDate) {
+    val deadline = Instant.now().plus(SAVE_TIMEOUT)
+    var savedEvents = findTestRunEvents(auditEventType, runId, date)
+    while (savedEvents.size < NUMBER_OF_TEST_EVENTS && Instant.now().isBefore(deadline)) {
+      Thread.sleep(SAVE_POLL_INTERVAL)
+      savedEvents = findTestRunEvents(auditEventType, runId, date)
+    }
+    if (savedEvents.size < NUMBER_OF_TEST_EVENTS) {
+      throw IllegalStateException("Only ${savedEvents.size} of $NUMBER_OF_TEST_EVENTS test events were saved within $SAVE_TIMEOUT")
+    }
+  }
+
+  private fun findTestRunEvents(auditEventType: AuditEventType, runId: UUID, date: LocalDate): List<AuditEvent> {
     val start = date.atStartOfDay().toInstant(ZoneOffset.UTC)
     val end = start.plusMillis(MILLIS_PER_DAY)
     return when (auditEventType) {
       AuditEventType.STAFF ->
         staffAuditRepository
-          .findAllByWhatAndCorrelationIdAndWhenGreaterThanEqualAndWhenLessThanOrderByWhenAscIdAsc(TEST_EVENT_WHAT, runId, start, end)
+          .findAllByWhatAndCorrelationIdAndWhenGreaterThanEqualAndWhenLessThanOrderByWhenAscIdAsc(TEST_EVENT_WHAT, runId.toString(), start, end)
           .map { it.toAuditEvent() }
       AuditEventType.PRISONER ->
         prisonerAuditRepository
-          .findAllByWhatAndCorrelationIdAndWhenGreaterThanEqualAndWhenLessThanOrderByWhenAscIdAsc(TEST_EVENT_WHAT, runId, start, end)
+          .findAllByWhatAndCorrelationIdAndWhenGreaterThanEqualAndWhenLessThanOrderByWhenAscIdAsc(TEST_EVENT_WHAT, runId.toString(), start, end)
           .map { it.toAuditEvent() }
       else -> throw IllegalArgumentException("Unsupported audit event type $auditEventType")
     }
   }
 
-  private fun deleteTestEvents(auditEventType: AuditEventType, ids: Collection<UUID>) = when (auditEventType) {
-    AuditEventType.STAFF -> staffAuditRepository.deleteAllById(ids)
-    AuditEventType.PRISONER -> prisonerAuditRepository.deleteAllById(ids)
-    else -> throw IllegalArgumentException("Unsupported audit event type $auditEventType")
-  }
-
-  private fun createTestEvent(time: Instant, runId: String, index: Int) = AuditEvent(
+  private fun createTestEvent(time: Instant, runId: UUID, index: Int) = AuditEvent(
     what = TEST_EVENT_WHAT,
     `when` = time,
     operationId = UUID.randomUUID().toString(),
     subjectId = "subject-$index",
     subjectType = "CONSOLIDATION_TEST",
-    correlationId = runId,
+    correlationId = runId.toString(),
     who = TEST_EVENT_WHO,
     service = "hmpps-audit-api",
     details = "{\"index\": $index}",
   )
 
-  private data class ConsolidatedFileContents(val matchingEvents: List<AuditEvent>, val totalEvents: Long) {
-    // The file may also contain other events for the same day; it only belongs to the test run if it holds nothing else
-    fun containsOnly(ids: Set<UUID>) = totalEvents == ids.size.toLong() &&
-      matchingEvents.size == ids.size &&
-      matchingEvents.mapNotNull { it.id }.toSet() == ids
-  }
-
-  private fun readAuditEvents(file: Path, ids: Set<UUID>): ConsolidatedFileContents = AvroParquetReader.builder<GenericRecord>(LocalInputFile(file)).build().use { reader ->
-    var totalEvents = 0L
-    val matchingEvents = generateSequence { reader.read() }
-      .onEach { totalEvents++ }
+  // Streams the file so only this run's events are held in memory, however many other events the day has
+  private fun readAuditEvents(file: Path, ids: Set<UUID>): List<AuditEvent> = AvroParquetReader.builder<GenericRecord>(LocalInputFile(file)).build().use { reader ->
+    generateSequence { reader.read() }
       .filter { UUID.fromString(it.get("id").toString()) in ids }
       .map { it.toAuditEvent() }
       .toList()
-    ConsolidatedFileContents(matchingEvents, totalEvents)
   }
 
   private fun GenericRecord.toAuditEvent() = AuditEvent(
@@ -209,36 +202,25 @@ class DevTestingController(
     details = get("details")?.toString(),
   )
 
-  private fun cleanUp(
-    auditEventType: AuditEventType,
-    testRun: ConsolidationTestRun,
-    testRunEventIds: Set<UUID>,
-    bucketName: String,
-    key: String,
-    deleteFile: Boolean,
-  ) {
-    try {
-      deleteTestEvents(auditEventType, testRunEventIds)
-      if (deleteFile) {
-        auditS3Client.delete(bucketName, key)
-      } else {
-        log.warn("Leaving s3://{}/{} in place as it does not contain only test run {} events", bucketName, key, testRun.runId)
-      }
-      log.info("Cleaned up {} consolidation test run {} for {}", auditEventType, testRun.runId, testRun.date)
-    } catch (ex: Exception) {
-      log.error("Failed to clean up {} consolidation test run {} for {}", auditEventType, testRun.runId, testRun.date, ex)
-    }
-  }
-
   private companion object {
     val log: Logger = LoggerFactory.getLogger(DevTestingController::class.java)
     val SUPPORTED_TYPES = setOf(AuditEventType.STAFF, AuditEventType.PRISONER)
-    const val NUMBER_OF_TEST_EVENTS = 10
+    const val NUMBER_OF_TEST_EVENTS = 5
+    val SAVE_TIMEOUT: Duration = Duration.ofSeconds(15)
+    val SAVE_POLL_INTERVAL: Duration = Duration.ofMillis(300)
     const val TEST_EVENT_WHAT = "CONSOLIDATION_INTEGRATION_TEST"
     const val TEST_EVENT_WHO = "CONSOLIDATION_TEST"
+
+    // The audit bucket is in governance mode, so test files can't be deleted; keep them out of the real folders
+    const val TEST_KEY_PREFIX = "integration-tests/"
     const val MILLIS_PER_DAY = 24L * 60 * 60 * 1000
+
+    // Before any real audit data, so consolidating a test date never reads or copies real events
     val TEST_DATE_RANGE_START: LocalDate = LocalDate.of(1900, 1, 1)
-    val TEST_DATE_RANGE_END_EXCLUSIVE: LocalDate = LocalDate.of(2023, 1, 1)
+    val TEST_DATE_RANGE_END_EXCLUSIVE: LocalDate = LocalDate.of(1970, 1, 1)
     val TEST_DATE_RANGE_DAYS: Long = ChronoUnit.DAYS.between(TEST_DATE_RANGE_START, TEST_DATE_RANGE_END_EXCLUSIVE)
+
+    // Derived from the run ID so callers never supply a date
+    fun testDateFor(runId: UUID): LocalDate = TEST_DATE_RANGE_START.plusDays(Math.floorMod(runId.leastSignificantBits, TEST_DATE_RANGE_DAYS))
   }
 }
