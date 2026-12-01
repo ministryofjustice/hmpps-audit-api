@@ -109,7 +109,12 @@ class DevTestingController(
       if (actualEvents != expectedEvents) {
         log.warn(
           "{} consolidation test run {} failed: s3://{}/{} does not contain the expected events. Expected {} but was {}",
-          auditEventType, runId, bucketName, key, expectedEvents, actualEvents,
+          auditEventType,
+          runId,
+          bucketName,
+          key,
+          expectedEvents,
+          actualEvents,
         )
         return TestRunStatus.FAILED
       }
