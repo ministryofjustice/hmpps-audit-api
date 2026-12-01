@@ -59,86 +59,64 @@ jobs:
           echo "::add-mask::$TOKEN"
           echo "token=$TOKEN" >> $GITHUB_OUTPUT
 
-      - name: Step 1 - Generate consolidation test events
-        id: generate_events
+      - name: Step 1 - Start consolidation test run
+        id: start_test_run
         env:
           TOKEN: ${{ steps.get_token.outputs.token }}
         run: |
-          RESPONSE=$(curl -sS --fail-with-body \
-            -X POST "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/test-events" \
-            -H "Authorization: Bearer $TOKEN") || {
-            echo "::error::Generate consolidation test events request failed. Response body:"
-            echo "$RESPONSE" | jq . 2>/dev/null || echo "$RESPONSE"
-            exit 1
-          }
+          HTTP_STATUS=$(curl -sS -o start_response.json -w "%{http_code}" \
+            -X POST "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/test-runs" \
+            -H "Authorization: Bearer $TOKEN")
 
-          echo "Generate consolidation test events response:"
-          echo "$RESPONSE" | jq .
-          echo "$RESPONSE" > consolidation_test_events.json
-
-          RUN_ID=$(jq -r '.runId' consolidation_test_events.json)
-          TEST_DATE=$(jq -r '.date' consolidation_test_events.json)
-          NUMBER_OF_EVENTS=$(jq '.events | length' consolidation_test_events.json)
-          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ] || [ -z "$TEST_DATE" ] || [ "$TEST_DATE" = "null" ] || [ "$NUMBER_OF_EVENTS" -eq 0 ]; then
-            echo "::error::Generate consolidation test events response is missing runId, date or events."
+          if [ "$HTTP_STATUS" != "202" ]; then
+            echo "::error::Starting the $AUDIT_EVENT_TYPE consolidation test run failed with HTTP status $HTTP_STATUS. See the application logs for details."
             exit 1
           fi
-          echo "Generated $NUMBER_OF_EVENTS $AUDIT_EVENT_TYPE consolidation test events for $TEST_DATE (run $RUN_ID)"
-          echo "run_id=$RUN_ID" >> $GITHUB_OUTPUT
-          echo "test_date=$TEST_DATE" >> $GITHUB_OUTPUT
 
-      - name: Step 2 - Trigger consolidation for the test date
-        env:
-          TOKEN: ${{ steps.get_token.outputs.token }}
-          RUN_ID: ${{ steps.generate_events.outputs.run_id }}
-          TEST_DATE: ${{ steps.generate_events.outputs.test_date }}
-        run: |
-          RESPONSE=$(curl -sS --fail-with-body -w "\nHTTP status: %{http_code}" \
-            -X POST "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/consolidations" \
-            -H "Content-Type: application/json" \
-            --data "{\"runId\": \"$RUN_ID\", \"date\": \"$TEST_DATE\"}" \
-            -H "Authorization: Bearer $TOKEN") || {
-            echo "::error::Trigger consolidation request failed. Response body:"
-            echo "$RESPONSE"
+          RUN_ID=$(jq -r '.runId' start_response.json)
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "::error::Start consolidation test run response is missing runId."
             exit 1
-          }
+          fi
+          echo "Started $AUDIT_EVENT_TYPE consolidation test run $RUN_ID"
+          echo "run_id=$RUN_ID" >> $GITHUB_OUTPUT
 
-          echo "$RESPONSE"
-          echo "Consolidation of $AUDIT_EVENT_TYPE audit events for $TEST_DATE accepted"
-
-      - name: Step 3 - Assert consolidated file contains the test events
+      - name: Step 2 - Wait for consolidation test run result
         env:
           TOKEN: ${{ steps.get_token.outputs.token }}
-          RUN_ID: ${{ steps.generate_events.outputs.run_id }}
-          TEST_DATE: ${{ steps.generate_events.outputs.test_date }}
+          RUN_ID: ${{ steps.start_test_run.outputs.run_id }}
           MAX_ATTEMPTS: 20
           RETRY_INTERVAL_SECONDS: 10
         run: |
           for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
-            HTTP_STATUS=$(curl -sS -o assertion_response.json -w "%{http_code}" \
-              -X POST "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/assertion" \
-              -H "Authorization: Bearer $TOKEN" \
-              -H "Content-Type: application/json" \
-              --data "{\"runId\": \"$RUN_ID\", \"date\": \"$TEST_DATE\"}")
+            HTTP_STATUS=$(curl -sS -o status_response.json -w "%{http_code}" \
+              "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/test-runs/$RUN_ID" \
+              -H "Authorization: Bearer $TOKEN")
 
-            if [ "$HTTP_STATUS" = "200" ]; then
-              echo "Assertion passed for $AUDIT_EVENT_TYPE consolidation on $TEST_DATE (run $RUN_ID)"
-              jq . assertion_response.json
-              exit 0
-            fi
-
-            if [ "$HTTP_STATUS" != "404" ]; then
-              echo "::error::Assertion request failed with HTTP status $HTTP_STATUS. Response body:"
-              jq . assertion_response.json 2>/dev/null || cat assertion_response.json
+            if [ "$HTTP_STATUS" != "200" ]; then
+              echo "::error::Getting the status of $AUDIT_EVENT_TYPE consolidation test run $RUN_ID failed with HTTP status $HTTP_STATUS. See the application logs for details."
               exit 1
             fi
 
-            echo "Attempt $ATTEMPT/$MAX_ATTEMPTS: consolidated file not ready yet - $(jq -r '.message' assertion_response.json 2>/dev/null)"
+            STATUS=$(jq -r '.status' status_response.json)
+            case "$STATUS" in
+              PASSED)
+                echo "$AUDIT_EVENT_TYPE consolidation test run $RUN_ID passed"
+                exit 0
+                ;;
+              PENDING)
+                echo "Attempt $ATTEMPT/$MAX_ATTEMPTS: $AUDIT_EVENT_TYPE consolidation test run $RUN_ID is still pending"
+                ;;
+              *)
+                echo "::error::$AUDIT_EVENT_TYPE consolidation test run $RUN_ID status: $STATUS. See the application logs for details."
+                exit 1
+                ;;
+            esac
+
             if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
               sleep "$RETRY_INTERVAL_SECONDS"
             fi
           done
 
-          echo "::error::Consolidated file was not ready after $MAX_ATTEMPTS attempts. Last response body:"
-          jq . assertion_response.json 2>/dev/null || cat assertion_response.json
+          echo "::error::$AUDIT_EVENT_TYPE consolidation test run $RUN_ID was still pending after $MAX_ATTEMPTS attempts."
           exit 1

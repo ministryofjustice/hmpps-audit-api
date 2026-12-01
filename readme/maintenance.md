@@ -101,16 +101,17 @@ After each dev and preprod deployment, `dev_integration_tests`/`preprod_integrat
 `pipeline.yml` run `environment_integration_test.yml` for `STAFF`, then `PRISONER`. There is
 no prod integration test.
 
-1. `POST /consolidation/{type}/test-events` sends 5 events through the audit queue on a
-   random date between 1900 and 2022, waits for them to be saved, and returns
-   `{runId, date, events}`. The run ID is used as the events' correlation ID.
-2. `POST /consolidation/{type}/consolidations` with `{runId, date}` starts the real
-   consolidation job for that date, writing to `integration-tests/<type>/year=Y/month=M/day=D/`
+The endpoints only return a run ID or a status. Test data, S3 locations and errors are logged
+(search the logs for the run ID), never returned, so a leaked token can't be used to read audit data.
+
+1. `POST /consolidation/{type}/test-runs` sends 5 events through the audit queue, waits for them
+   to be saved, starts the real consolidation job for their date and returns `202 {runId}`. The
+   date (1900–1969, before any real data) is derived from the run ID, which is also the events'
+   correlation ID. The file is written to `integration-tests/<type>/year=Y/month=M/day=D/`
    instead of the real folder.
-3. `POST /consolidation/{type}/assertion` with `{runId, date}` reads the consolidated file
-   and compares it with the run's events: 200 passed, 404 not ready yet, 400 unknown run,
-   500 mismatch. The workflow retries on 404 for up to 20 attempts, 10 seconds apart;
-   consolidation in dev takes around 90 seconds.
+2. `GET /consolidation/{type}/test-runs/{runId}` compares the consolidated file with the run's
+   events and returns `{status}`: `PENDING`, `PASSED` or `FAILED`; 404 for an unknown run. The
+   workflow polls up to 20 times, 10 seconds apart; consolidation in dev takes around 90 seconds.
 
 Test events and consolidated test files are never deleted: Postgres and the S3 bucket (governance
 mode) are both locked down.
