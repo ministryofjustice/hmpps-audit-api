@@ -43,6 +43,8 @@ generic-service:
     SPRING_PROFILES_ACTIVE: "logstash"
     APPLICATIONINSIGHTS_AUDIT_EVENT_DETAILS: false
     SAVE_TO_S3_BUCKET: false
+    AUDIT_CONSOLIDATION_ENABLED: "true"
+    AUDIT_CONSOLIDATION_ENABLED_TYPES: "STAFF,PRISONER"
 
   # Pre-existing kubernetes secrets to load as environment variables in the deployment.
   # namespace_secrets:

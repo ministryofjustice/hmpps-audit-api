@@ -65,7 +65,7 @@ jobs:
           TOKEN: ${{ steps.get_token.outputs.token }}
         run: |
           HTTP_STATUS=$(curl -sS -o start_response.json -w "%{http_code}" \
-            -X POST "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/test-runs" \
+            -X POST "$ENV_TEST_URL/internal/integration-test/consolidation/$AUDIT_EVENT_TYPE/test-runs" \
             -H "Authorization: Bearer $TOKEN")
 
           if [ "$HTTP_STATUS" != "202" ]; then
@@ -90,7 +90,7 @@ jobs:
         run: |
           for ATTEMPT in $(seq 1 "$MAX_ATTEMPTS"); do
             HTTP_STATUS=$(curl -sS -o status_response.json -w "%{http_code}" \
-              "$ENV_TEST_URL/internal/dev-testing/consolidation/$AUDIT_EVENT_TYPE/test-runs/$RUN_ID" \
+              "$ENV_TEST_URL/internal/integration-test/consolidation/$AUDIT_EVENT_TYPE/test-runs/$RUN_ID" \
               -H "Authorization: Bearer $TOKEN")
 
             if [ "$HTTP_STATUS" != "200" ]; then

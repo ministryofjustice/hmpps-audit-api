@@ -92,14 +92,13 @@ For LocalStack, create the bucket
 
 ### Consolidation integration test
 
-Profiles: `dev` is for running locally; `aws-testing` is for the deployed dev and preprod
-environments (set in `helm_deploy/values-dev.yaml` and `values-preprod.yaml`). `aws-testing`
-enables consolidation for `STAFF` and `PRISONER` and loads `DevTestingController`
-(`/internal/dev-testing`, role `ROLE_AUDIT_INTEGRATION_TEST`), which is not available in prod.
+`ConsolidationIntegrationTestController` (`/internal/integration-test/consolidation`, role
+`ROLE_AUDIT_INTEGRATION_TEST`) is available in every environment. Consolidation is enabled for
+`STAFF` and `PRISONER` in all environments via `helm_deploy/hmpps-audit-api/values.yaml`.
 
-After each dev and preprod deployment, `dev_integration_tests`/`preprod_integration_tests` in
-`pipeline.yml` run `environment_integration_test.yml` for `STAFF`, then `PRISONER`. There is
-no prod integration test.
+After each deployment, `dev_integration_tests`/`preprod_integration_tests`/`prod_integration_tests`
+in `pipeline.yml` run `environment_integration_test.yml` for `STAFF`, then `PRISONER`. Preprod
+and prod are only deployed once the previous environment's tests pass.
 
 The endpoints only return a run ID or a status. Test data, S3 locations and errors are logged
 (search the logs for the run ID), never returned, so a leaked token can't be used to read audit data.
