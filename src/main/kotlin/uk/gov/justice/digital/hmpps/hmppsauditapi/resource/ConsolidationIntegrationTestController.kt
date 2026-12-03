@@ -5,7 +5,6 @@ import org.apache.parquet.avro.AvroParquetReader
 import org.apache.parquet.io.LocalInputFile
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import org.springframework.context.annotation.Profile
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.access.prepost.PreAuthorize
@@ -36,10 +35,9 @@ import java.util.UUID
 import kotlin.random.Random
 
 @RestController
-@Profile("aws-testing")
-@RequestMapping("/internal/dev-testing/consolidation/{auditEventType}/test-runs")
+@RequestMapping("/internal/integration-test/consolidation/{auditEventType}/test-runs")
 @PreAuthorize("hasRole('ROLE_AUDIT_INTEGRATION_TEST')")
-class DevTestingController(
+class ConsolidationIntegrationTestController(
   private val staffAuditRepository: StaffAuditRepository,
   private val prisonerAuditRepository: PrisonerAuditRepository,
   private val auditQueueService: AuditQueueService,
@@ -203,7 +201,7 @@ class DevTestingController(
   )
 
   private companion object {
-    val log: Logger = LoggerFactory.getLogger(DevTestingController::class.java)
+    val log: Logger = LoggerFactory.getLogger(ConsolidationIntegrationTestController::class.java)
     val SUPPORTED_TYPES = setOf(AuditEventType.STAFF, AuditEventType.PRISONER)
     const val NUMBER_OF_TEST_EVENTS = 5
     val SAVE_TIMEOUT: Duration = Duration.ofSeconds(15)

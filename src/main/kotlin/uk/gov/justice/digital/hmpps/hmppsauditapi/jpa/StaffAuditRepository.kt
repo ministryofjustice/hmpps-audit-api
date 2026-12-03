@@ -27,7 +27,7 @@ interface StaffAuditRepository :
   )
   fun findAllByWhenGreaterThanEqualAndWhenLessThanOrderByWhenAscIdAsc(start: Instant, end: Instant): Stream<StaffAuditEvent>
 
-  /** For dev integration tests only (DevTestingController); not for use in application code. */
+  /** For consolidation integration tests only (ConsolidationIntegrationTestController); not for use in application code. */
   fun findAllByWhatAndCorrelationIdAndWhenGreaterThanEqualAndWhenLessThanOrderByWhenAscIdAsc(
     what: String,
     correlationId: String,
